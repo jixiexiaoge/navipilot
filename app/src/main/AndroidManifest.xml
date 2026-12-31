@@ -1,0 +1,226 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <queries>
+        <!-- Allow checking available map apps on Android 11+. -->
+        <package android:name="com.autonavi.amapauto" />
+        <package android:name="io.dushu.car" />
+        <intent>
+            <action android:name="action.com.autosdk.sr.SDService" />
+        </intent>
+        <intent>
+            <action android:name="action.com.autosdk.protocol.ProtocolService" />
+        </intent>
+        <!-- 2026-11-14：副屏手机地图从高德手机版换成腾讯地图。
+             minimap 的声明保留——接收器仍在监听 com.autonavi.minimap.* 广播，
+             设备上装着高德手机版时那条兼容链路依然可用。 -->
+        <package android:name="com.autonavi.minimap" />
+        <package android:name="com.tencent.wecarnavi" />
+        <!-- 8899 AIDL 探针：只声明 package 在部分 ROM 上仍可能解析不到服务组件，
+             这里连 action 一起声明，双保险（只影响可见性，不涉及权限）。 -->
+        <intent>
+            <action android:name="com.tencent.wecarnavi.sdk.NaviSdkService" />
+        </intent>
+        <!-- P0-1：Android 11+ 包可见性，检测 debug 变体并存（两套投屏会抢端口与高德） -->
+        <package android:name="com.jixiexiaoge.drivingassist.debug" />
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
+    <!-- 比亚迪高德 ContentProvider 数据读取权限（normal 级，不弹窗） -->
+    <uses-permission android:name="com.byd.naviauto.mapprovider.permission.READ_NAVI_DATA" />
+
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <!-- 保持屏幕常亮和防止休眠权限 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <!--
+        震动：九宫格「标定」格盲打时的触觉反馈（2026-11-29）。
+        普通权限、无运行时弹窗；车机没有马达时 hasVibrator() 返回 false，代码里已兜住。
+    -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <!-- 前台服务权限 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- Android 13+ notification runtime permission for foreground service notifications -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- 忽略电池优化权限 -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <!-- 位置权限 -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+    <!-- MockLocation权限已移至 src/debug/AndroidManifest.xml（Release lint要求） -->
+
+    <!-- 网络权限 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!--
+        ProjectionService 用 foregroundServiceType="connectedDevice"（投屏给车机浏览器）。
+        Android 14+ 除了 FOREGROUND_SERVICE_CONNECTED_DEVICE，还要求**至少一个**「连接类」
+        权限作为前置条件，否则 startForeground 直接抛 SecurityException 把进程带走
+        （7.9.37 点「投屏」闪退就是这个原因）。
+        CHANGE_NETWORK_STATE / CHANGE_WIFI_STATE 是 normal 级，安装即授予，不会弹窗。
+    -->
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission
+        android:name="android.permission.WRITE_SECURE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
+
+    <!-- 图片选择权限 -->
+    <!-- READ_EXTERNAL_STORAGE 在 targetSdk 35 下已失效且不会被授予（2026-11-28 S2-5 移除） -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    
+    <!-- 附近 WiFi 设备权限 -->
+    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" />
+
+    <!-- 传感器和硬件功能 -->
+    <uses-feature android:name="android.hardware.sensor.accelerometer" android:required="true" />
+    <uses-feature android:name="android.hardware.sensor.compass" android:required="true" />
+    <uses-feature android:name="android.hardware.location.gps" android:required="false" />
+
+    <application
+        android:name="com.jixiexiaoge.drivingassist.CarrotApplication"
+        android:allowBackup="true"
+        android:largeHeap="true"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.DrivingAssist"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:usesCleartextTraffic="true"
+        tools:targetApi="31">
+        <!-- 禁用OAID获取，避免非OPPO设备上 com.heytap.openid 包找不到的异常 -->
+        <meta-data
+            android:name="com.heytap.openid.disable"
+            android:value="true" />
+        <activity
+            android:name="com.jixiexiaoge.drivingassist.MainActivity"
+            android:exported="true"
+            android:theme="@style/Theme.DrivingAssist"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|fontScale|keyboardHidden"
+            android:windowSoftInputMode="adjustResize"
+            android:excludeFromRecents="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- LicenseVerificationActivity 已移除 -->
+
+        <!-- 前台服务 - 用于保持应用在后台稳定运行 -->
+        <!--
+            location|specialUse（2026-11-28，S0-2）：
+            location 类型在 Android 14+ 要求「启动时已授予位置权限」，而本服务在
+            MainActivity.onCreate 就会被拉起，此时权限尚未申请 → SecurityException →
+            服务没进前台 → 5 秒后进程被杀。声明两种类型后，服务在没有位置权限时
+            以 specialUse 降级进前台（见 CarrotAmapForegroundService.startForegroundService）。
+        -->
+        <service
+            android:name="com.jixiexiaoge.drivingassist.CarrotAmapForegroundService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="location|specialUse"
+            android:stopWithTask="false">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps the navigation data probe alive while waiting for location permission" />
+        </service>
+
+        <service
+            android:name="com.navipilot.amap2tesla.projection.ProjectionService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
+        <!-- 比亚迪高德直连 SOME/IP 服务（取代独立探针 com.ts.car.someip.service） -->
+        <service
+            android:name="com.jixiexiaoge.drivingassist.bydprobe.BydSomeIpServerService"
+            android:enabled="true"
+            android:exported="true" />
+        <service
+            android:name="com.jixiexiaoge.drivingassist.bydprobe.BydSomeIpClientService"
+            android:enabled="true"
+            android:exported="true" />
+
+        <service
+            android:name="com.navipilot.amap2tesla.network.TeslaVirtualIpService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Maintains the local fixed address used by the Navipilot Amap projection connection" />
+        </service>
+
+        <!--
+          高德车机版广播接收器。
+          注意：高德不提供签名级自定义权限，本接收器**必须** exported 才能收到外部广播，
+          因此无法在清单层校验发送方身份。原先声明的 android:permission="INTERNET" 是
+          normal 级权限（声明即得），不构成任何访问控制，已移除以免造成"已保护"的错觉。
+
+          残留风险：同设备上的任意 App 都可以伪造这些 action + extras，污染 7714 上行数据。
+          缓解措施（见 AmapAutoStaticReceiver.onReceive）：拉起界面的频率节流、
+          不再逐键 dump extras、关键字段在解析层做数值范围校验。
+        -->
+        <receiver
+            android:name="com.jixiexiaoge.drivingassist.AmapAutoStaticReceiver"
+            android:exported="true"
+            android:enabled="true">
+            <intent-filter android:priority="1000">
+                <action android:name="AUTONAVI_STANDARD_BROADCAST_SEND" />
+                <action android:name="AMAP_BROADCAST_SEND" />
+                <action android:name="AUTONAVI_BROADCAST_SEND" />
+                <action android:name="AMAP_NAVI_ACTION_UPDATE" />
+                <action android:name="AMAP_NAVI_ACTION_TURN" />
+                <action android:name="AMAP_NAVI_ACTION_ROUTE" />
+                <action android:name="AMAP_NAVI_ACTION_LOCATION" />
+            </intent-filter>
+        </receiver>
+
+        <!-- FileProvider - 用于分享图片等文件 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
+        <!-- 自有常驻特权守护进程 Binder 回传网关（运行时校验调用方 UID 仅为 0/2000/自身） -->
+        <provider
+            android:name="com.navipilot.amap2tesla.privileged.PrivilegedBridgeProvider"
+            android:authorities="${applicationId}.privileged"
+            android:exported="true"
+            tools:ignore="ExportedContentProvider" />
+
+        <!-- 通知栏无线调试 6 位配对码快捷输入接收器 -->
+        <receiver
+            android:name="com.navipilot.amap2tesla.privileged.AdbPairingReceiver"
+            android:exported="false" />
+        
+    </application>
+
+</manifest>

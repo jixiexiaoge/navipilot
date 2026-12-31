@@ -1,0 +1,43 @@
+*.iml
+.gradle
+/local.properties
+/.idea/caches
+/.idea/libraries
+/.idea/modules.xml
+/.idea/workspace.xml
+/.idea/navEditor.xml
+/.idea/assetWizardSettings.xml
+.DS_Store
+/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+"*.hprof"
+
+# API Keys — 本地配置，不提交到仓库
+secrets.properties
+
+# Signing material — keep release keys outside the repository
+*.keystore
+*.jks
+*.p12
+
+# AtomCode local-scope configs (machine-specific)
+.atomcode/local/
+
+# Agent 工作区（本机专用，不进仓库）
+.workbuddy/
+
+# 临时日志
+*.log
+work-lint*.log
+
+# Windows 资源管理器缩略图缓存：混进 res/ 会让 AAPT2 直接中断构建
+Thumbs.db
+Desktop.ini
+
+# Local commerce data and private configuration (already-tracked files are not ignored)
+/web/commerce/commerce.db
+/web/commerce/commerce.db-*
+/web/commerce/.env

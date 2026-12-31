@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <!-- ts/car/someip/sdk 是比亚迪高德 SOME/IP AIDL 契约（writeToParcel(_, 1) 为 PARCELABLE_WRITE_RETURN_VALUE） -->
+    <issue id="WrongConstant">
+        <ignore path="src/main/java/ts/car/someip/sdk/**" />
+    </issue>
+</lint>

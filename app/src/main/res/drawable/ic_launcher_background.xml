@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    自适应图标背景（2026-11-29 重做）。
+
+    原来是纯色 #A9D8FA 的 <shape>：浅蓝底在桌面强光下几乎和白色图标糊在一起，
+    与 App 内的深色仪表盘（Surface900 = #0B1220）也不是一套语言。
+    现在改成深海蓝竖向渐变，跟车内界面同色系，四角/夜间都能一眼认出。
+
+    视口 108×108 是自适应图标规范尺寸；渐变必须铺满整块，否则被各厂商的圆角/水滴
+    裁切后边缘会露出底色。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="54"
+                android:startY="0"
+                android:endX="54"
+                android:endY="108"
+                android:type="linear">
+                <!-- 上：偏亮的深蓝，像远处路面的天光 -->
+                <item android:offset="0" android:color="#FF162A4A" />
+                <!-- 中：App 主色 -->
+                <item android:offset="0.55" android:color="#FF0B1220" />
+                <!-- 下：压暗收边，避免底部发灰 -->
+                <item android:offset="1" android:color="#FF070D18" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

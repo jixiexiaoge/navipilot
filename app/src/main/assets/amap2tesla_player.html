@@ -1,0 +1,986 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>导航地图投屏</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background: #000;
+      color: #fff;
+      font-family: "Microsoft YaHei", "PingFang SC", system-ui, -apple-system, sans-serif;
+    }
+    /* 主画面：车机版。位置与尺寸全由 JS 按布局分配（分屏时只占左侧）。 */
+    #screen {
+      /* 必须 position:fixed 锚定视口（7.9.63 实测定论）：
+         本 app 内嵌 WebView 里 vh 恒等于 0、html/body 的 height:100% 链也解析成 0
+         （DevTools 实测 htmlCssH=0px 而 ICB=230px 正常），普通文档流百分比高度全灭；
+         只有 fixed 相对 ICB 定位能拿到真实视口尺寸（fixed+100% = 337x230 实测通过）。
+         车机/桌面浏览器 fixed 同样标准，行为一致。 */
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      /* contain：不拉伸、不裁切地图画面 */
+      object-fit: contain;
+      background: #000;
+      touch-action: none;
+    }
+    /* 副画面：高德手机版。9.8 起是「分屏的右半」，不再是浮在角落的画中画，
+       所以没有圆角和阴影；尺寸同样由 JS 按布局分配。 */
+    #phoneFrame {
+      position: fixed;
+      left: 0;
+      top: 0;
+      width: 0;
+      height: 0;
+      display: none;
+      z-index: 20;
+      background: #000;
+      touch-action: none;
+    }
+    body[data-layout="split"] #phoneFrame {
+      /* 分屏时两侧底色接近，需要一条细线把两块屏分开。
+         手机版在左、车机版在右，所以分隔线画在手机版右侧。 */
+      border-right: 1px solid rgba(255, 255, 255, .18);
+    }
+    #phone {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+      background: #000;
+      touch-action: none;
+    }
+    /* 仅在没有画面时出现的极简提示，出图后自动隐藏 */
+    #status {
+      position: fixed;
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%, -50%);
+      display: none;
+      max-width: calc(100vw - 32px);
+      padding: 14px 20px;
+      border-radius: 14px;
+      background: rgba(0, 0, 0, .62);
+      color: rgba(255, 255, 255, .92);
+      font-size: 16px;
+      line-height: 1.5;
+      text-align: center;
+      pointer-events: none;
+      z-index: 30;
+    }
+    /* P1-7：重建等首帧超时后的一键重试（只在超时时出现） */
+    #retryBtn {
+      position: fixed;
+      left: 50%;
+      top: calc(50% + 42px);
+      transform: translateX(-50%);
+      display: none;
+      padding: 9px 22px;
+      border: 1px solid rgba(255, 255, 255, .5);
+      border-radius: 10px;
+      background: rgba(20, 24, 34, .92);
+      color: #fff;
+      font-size: 14px;
+      cursor: pointer;
+      z-index: 31;
+    }
+  </style>
+</head>
+<body data-layout="map">
+  <img id="screen" alt="导航地图投屏">
+  <div id="phoneFrame">
+    <img id="phone" alt="高德手机版">
+  </div>
+  <div id="status" aria-live="polite">正在连接手机投屏服务...</div>
+  <button id="retryBtn" type="button">重试</button>
+  <script>
+    const screen = document.getElementById('screen');
+    const phone = document.getElementById('phone');
+    const phoneFrame = document.getElementById('phoneFrame');
+    const status = document.getElementById('status');
+    const retryBtn = document.getElementById('retryBtn');
+    const embeddedPreview = new URLSearchParams(location.search).get('embedded') === '1';
+    /** 诊断开关：`?diag=1` 时把面板几何写进 document.title（只用于排查黑边）。 */
+    const diagMode = new URLSearchParams(location.search).get('diag') === '1';
+    const jpegFrames = embeddedPreview &&
+      new URLSearchParams(location.search).get('transport') !== 'mjpeg';
+    /** 内嵌预览的帧率上限：卡片小、还要同时跑两路，不需要跟满 24fps。 */
+    const EMBEDDED_MAX_FPS = 12;
+
+    let control = null;
+    let heartbeatTimer = null;
+    let retryTimer = null;
+    let retryReason = '';
+    let retryRemaining = 0;
+    let retryReloadStream = false;
+    let reconnecting = false;
+    let viewportTimer = null;
+    let outputWidth = 1280;
+    let outputHeight = 720;
+    let hasVideoFrame = false;
+    let frameTimer = null;
+    let frameRequest = null;
+    let frameLoading = false;
+    let frameStopped = false;
+    let frameSequence = null;
+    let frameIntervalMs = 1000 / 30;
+    let fullscreenPending = false;
+    let fullscreenSettled = false;
+    // 服务端正在重建虚拟屏（车机浏览器改了尺寸，高德要冷启动 5~10 秒）。
+    // 这段时间没有新帧，用文案区分「坏了」和「正在适配」，否则看着像黑屏故障。
+    let resizing = false;
+    // P1-7：重建阶段（creating/launching/waiting）、已耗时、首帧超时标记（来自 /health）。
+    let resizePhase = '';
+    let resizeElapsedMs = 0;
+    let resizeTimedOut = false;
+
+    // ── 布局状态 ──
+    // map = 全屏那一路（10.2.3 起唯一默认、也是单屏架构下唯一合法值）。
+    // split / phone 是「主屏高德 + 副屏腾讯」双屏时代的布局，服务端不会再推这两个值，
+    // 保留样式只为兼容老浏览器缓存的页面；服务端通过 WebSocket 推 {"type":"layout"}。
+    let layoutMode = 'map';
+    let phoneStreaming = false;
+    let phoneSourceWidth = 608;
+    let phoneSourceHeight = 1312;
+    const touchChannels = [];
+
+    function visibleViewport() {
+      const viewport = window.visualViewport;
+      const width = (viewport && viewport.width) || window.innerWidth ||
+        document.documentElement.clientWidth || 0;
+      const height = (viewport && viewport.height) || window.innerHeight ||
+        document.documentElement.clientHeight || 0;
+      return {
+        left: viewport ? viewport.offsetLeft : 0,
+        top: viewport ? viewport.offsetTop : 0,
+        width,
+        height
+      };
+    }
+
+    /** 副屏没在跑时，"手机版"和"分屏"都没有意义，一律退化成只看车机版。 */
+    function effectiveLayout() {
+      return phoneFrame.dataset.active === '1' ? layoutMode : 'map';
+    }
+
+    function place(element, viewport, offsetX, width, height, offsetY) {
+      element.style.left = (viewport.left + (offsetX || 0)) + 'px';
+      element.style.top = (viewport.top + (offsetY || 0)) + 'px';
+      element.style.width = (width == null ? viewport.width : width) + 'px';
+      element.style.height = (height == null ? viewport.height : height) + 'px';
+    }
+
+    // ── 面板比例对齐（9.9.8）──
+    // 每块 <img> 都是 object-fit 缩放到自己的盒子里，**盒子比例 ≠ 画面比例就一定留黑边**。
+    // 黑边的两个来源：
+    //   1) 盒子比例 ≠ 虚拟屏比例（服务端 align16 取整最多差 ~1%，肉眼可见一条细边）；
+    //   2) 手机版盒子宽度被「最多占 46%」的兜底规则压窄（或沿用上一次全屏手机版的
+    //      横屏比例），竖屏画面塞进横盒子 → 左右各留一条黑边。
+    // 对策：2.5% 以内用 cover 吃掉（裁掉的是 1% 量级，看不出来），超过就说明真的是
+    // 区域和虚拟屏对不上，交给 syncPanelViewports 让服务端按区域重建那一块虚拟屏。
+    const FIT_TOLERANCE = 0.025;
+    /** 手机版最宽占比：兜底用，正常横窗口下永远不会触发（0.4634 远小于 0.6）。 */
+    const MAX_PHONE_SHARE = 0.6;
+    let healthSeen = false;
+    let lastAutoResizeAt = 0;
+    /** 副屏短暂掉线的宽限：避免整页在 split ↔ map 之间来回跳（跳跃都会触发重建）。 */
+    let phoneEverRunning = false;
+    let phoneLastRunningAt = 0;
+    const PHONE_GRACE_MS = 6000;
+    /** 车机浏览器已经认领过主屏尺寸（内嵌卡片要让位，别再抢）。 */
+    let externalClaimed = false;
+    /** 待确认的重建目标：同一目标连续观察 [RESIZE_SETTLE_MS] 才真的发，避免抖动误触发。 */
+    let pendingResizeKey = '';
+    let pendingResizeAt = 0;
+    const RESIZE_SETTLE_MS = 1200;
+
+    /** 副屏只是短暂不可用（重启中）：这时候不要按「只剩车机版」重新定尺寸。 */
+    function phoneBrieflyGone() {
+      return layoutMode === 'split' &&
+        phoneFrame.dataset.active !== '1' &&
+        phoneEverRunning &&
+        Date.now() - phoneLastRunningAt < 20000;
+    }
+
+    function rectOf(element) {
+      const rect = element.getBoundingClientRect();
+      return rect.width > 1 && rect.height > 1 ? rect : null;
+    }
+
+    /** 盒子比例相对画面比例的偏差（0 = 完全一致）。 */
+    function aspectMismatch(rect, sourceWidth, sourceHeight) {
+      if (!(rect && sourceWidth > 0 && sourceHeight > 0)) return 0;
+      const box = rect.width / rect.height;
+      const source = sourceWidth / sourceHeight;
+      return Math.abs(box - source) / source;
+    }
+
+    /** 小偏差用 cover 补掉缝，大偏差保持 contain（宁可留边也不裁地图边缘）。 */
+    function applyFit() {
+      const mapRect = rectOf(screen);
+      if (mapRect) {
+        // 内嵌预览（app 里那张卡片）不能协商尺寸，卡片比例也不固定：宁可轻微裁掉
+        // 地图边缘，也不要在巴掌大的卡片里留两条大黑边。
+        const tolerance = embeddedPreview ? 0.35 : FIT_TOLERANCE;
+        const externalPortrait = !embeddedPreview && outputHeight > outputWidth;
+        screen.style.objectFit =
+          !externalPortrait && aspectMismatch(mapRect, outputWidth, outputHeight) <= tolerance
+            ? 'cover' : 'contain';
+      }
+      const phoneRect = rectOf(phoneFrame);
+      if (phoneRect) {
+        phone.style.objectFit =
+          aspectMismatch(phoneRect, phoneSourceWidth, phoneSourceHeight) <= FIT_TOLERANCE
+            ? 'cover' : 'contain';
+      }
+    }
+
+    function sendViewport(slot, rect) {
+      if (!(rect && rect.width > 0 && rect.height > 0)) return;
+      if (!control || control.readyState !== WebSocket.OPEN) return;
+      // 主屏尺寸的权威只有车机浏览器；但**副屏（手机版）**允许内嵌卡片协商 ——
+      // app 里点「全屏手机版」时，卡片就是这块画面唯一的显示区域，不协商就只能
+      // 把竖屏画面塞在横卡片中间（两侧大黑边）。车机浏览器在场时（externalClaimed）
+      // 让位给它，避免两个客户端抢同一块屏来回改。
+      if (embeddedPreview && (slot !== 'b' || externalClaimed)) return;
+      control.send(JSON.stringify({
+        type: 'viewport',
+        slot: slot,
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+        dpr: window.devicePixelRatio || 1
+      }));
+    }
+
+    /**
+     * 同一目标连续观察两次（间隔 ≥ [RESIZE_SETTLE_MS]）才真的申请重建。
+     * 窗口拖动、折叠屏内外屏切换、副屏重启都会让矩形抖一下，抖一下就重建一次
+     * 就是一次高德冷启动（5~10 秒），必须挡掉。
+     */
+    function confirmAndSend(slot, rect) {
+      const key = slot + ':' + Math.round(rect.width) + 'x' + Math.round(rect.height);
+      const now = Date.now();
+      if (key !== pendingResizeKey) {
+        pendingResizeKey = key;
+        pendingResizeAt = now;
+        return;
+      }
+      if (now - pendingResizeAt < RESIZE_SETTLE_MS) return;
+      if (now - lastAutoResizeAt < 6000) return;
+      lastAutoResizeAt = now;
+      pendingResizeKey = '';
+      sendViewport(slot, rect);
+    }
+
+    /**
+     * 让每块虚拟屏的比例跟它在屏幕上的显示区域绑死 —— 这才是黑边的根治办法。
+     *
+     * 只在大偏差（> 2.5%）时才申请重建：重建意味着 release + create + 重新拉起高德
+     * （车机版冷启动 5~10 秒），所以「已经对得上」的布局切换仍然是瞬时的。
+     */
+    function syncPanelViewports() {
+      if (!healthSeen) return;
+      if (!control || control.readyState !== WebSocket.OPEN) return;
+      const mode = effectiveLayout();
+      if (mode === 'phone') {
+        // 「全屏手机版」= 手机版铺满窗口。只有让**副屏按显示区域改尺寸**才可能铺满
+        // （竖屏 608×1312 塞进横窗口，两边必然是黑边）。9.9.9 起服务端是原地 resize，
+        // 手机版 App 只收到一次配置变更、按新尺寸重排 —— 导航中的路线不会丢。
+        const phoneRect = rectOf(phoneFrame);
+        if (aspectMismatch(phoneRect, phoneSourceWidth, phoneSourceHeight) > FIT_TOLERANCE) {
+          confirmAndSend('b', phoneRect);
+        }
+        return;
+      }
+      // 内嵌卡片到此为止：主屏尺寸只由车机浏览器决定（两条来源抢主屏会反复重建）。
+      if (embeddedPreview) return;
+      // 分屏偏好下副屏只是**短暂**不可用（重启/重建中）时，绝不能把它当成
+      // 「只剩车机版」去把主屏拉到整窗尺寸：等它回来又得拉窄，一来一回两次冷启动。
+      if (phoneBrieflyGone()) return;
+      const mapRect = rectOf(screen);
+      /*
+       * 10.2.3：**不再因为「容器比例 ≠ 画布比例」重建虚拟屏**。
+       *
+       * 画布比例已经由服务端锁死（TARGET_ASPECT，折叠屏展开 1.194:1），
+       * 容器比例不同是正常状态 —— 那部分由 object-fit: contain 留黑边解决。
+       * 如果还按旧逻辑（比例差 > 2.5% 就请求重建），服务端每次都会拒绝改动比例，
+       * 前端每次都会再发现不符 —— 形成「每 1 秒重建一次虚拟屏」的死循环，
+       * 表现就是画面一直黑一下亮一下、高德反复冷启动。
+       *
+       * 现在只在**像素档位明显不匹配**时才申请重建（窗口被拉得远大于画布 → 要更高像素；
+       * 缩得很小 → 降负载），这才是真正值得付 5~10 秒重建代价的场景。
+       */
+      const wRatio = mapRect.width / Math.max(1, outputWidth);
+      const hRatio = mapRect.height / Math.max(1, outputHeight);
+      const needSharper = wRatio > 1.35 || hRatio > 1.35;
+      const needCheaper = wRatio < 0.5 && hRatio < 0.5;
+      if (needSharper || needCheaper) {
+        confirmAndSend('a', mapRect);
+      }
+    }
+
+    /**
+     * 按当前布局摆两块画面。
+     *
+     * 分屏时手机版宽度 = min(视口高 × 608/1312, 视口宽 × 46%)：
+     * 前者让它「按高度撑满竖屏比例」，后者防止超宽屏上把车机版挤得太窄。
+     */
+    function applyLayout() {
+      const viewport = visibleViewport();
+      if (!(viewport.width > 0 && viewport.height > 0)) return;
+      const mode = effectiveLayout();
+      document.body.dataset.layout = mode;
+
+      // 显隐由这里**唯一决定**（9.9.5）。
+      //
+      // 以前 phoneFrame 的 display 只在 syncPhoneStream 里设过：进过一次分屏就是
+      // display:block，之后切到「全屏车机版」没有任何人把它关掉 —— 于是 split 里
+      // 那块手机版画面会**原地留在左上角**，变成一坨悬浮的旧画面盖在车机版上。
+      const showPhone = phoneFrame.dataset.active === '1' && mode !== 'map';
+      phoneFrame.style.display = showPhone ? 'block' : 'none';
+      screen.style.display = mode === 'phone' ? 'none' : 'block';
+
+      if (mode === 'phone') {
+        place(phoneFrame, viewport, 0, viewport.width);
+        applyFit();
+        syncPanelViewports();
+        return;
+      }
+
+      if (mode === 'split') {
+        const ratio = phoneSourceWidth / phoneSourceHeight;
+        // 9.9.8：手机版宽度**按源画面比例**算，不掺任何其他约束 —— 这是「左右不留黑边」
+        // 的唯一算法（盒子比例 == 画面比例，object-fit 就正好铺满）。
+        // 以前是 min(高×比例, 宽×46%)：46% 一旦生效，盒子就被压窄，竖屏画面塞进去
+        // 只能按高度缩放，左右各留一条黑边；极端窄窗口下才需要这个兜底，
+        // 而且现在兜底也保持比例（宁可高度留白也不裁手机版 UI）。
+        let phoneWidth = Math.round(viewport.height * ratio);
+        let phoneHeight = viewport.height;
+        let phoneTop = 0;
+        const maxPhoneWidth = Math.round(viewport.width * MAX_PHONE_SHARE);
+        if (phoneWidth > maxPhoneWidth) {
+          phoneWidth = maxPhoneWidth;
+          phoneHeight = Math.round(phoneWidth / ratio);
+          phoneTop = Math.round((viewport.height - phoneHeight) / 2);
+        }
+        // 9.9.1：**手机版放左、车机版放右**。
+        // 车机版那块占「总宽 − 手机宽」，宽度和换位前完全一样，
+        // 所以 reportViewport 报出去的尺寸不变 —— 换位不会触发虚拟屏重建。
+        // 触摸通道是绑在元素上的（screen→slot a、phone→slot b），不随位置变化。
+        place(phoneFrame, viewport, 0, phoneWidth, phoneHeight, phoneTop);
+        place(screen, viewport, phoneWidth, viewport.width - phoneWidth);
+      } else {
+        place(screen, viewport, 0, viewport.width);
+      }
+      // 摆完立刻按盒子/画面比例决定 contain 还是 cover，并把「比例真的对不上」的
+      // 那一块交给服务端按区域重建（大偏差才会触发，见 syncPanelViewports）。
+      applyFit();
+      syncPanelViewports();
+      // 诊断：?diag=1 时把三块尺寸写进标题，方便 `chrome --dump-dom` / 截图排查黑边，
+      // 普通访问完全不受影响。
+      if (diagMode) {
+        const mapRect = rectOf(screen);
+        const phoneRect = rectOf(phoneFrame);
+        document.title = 'diag ' + mode +
+          ' win=' + Math.round(viewport.width) + 'x' + Math.round(viewport.height) +
+          ' map=' + (mapRect ? Math.round(mapRect.width) + 'x' + Math.round(mapRect.height) : '-') +
+          ' phone=' + (phoneRect ? Math.round(phoneRect.width) + 'x' + Math.round(phoneRect.height) : '-') +
+          ' srcA=' + outputWidth + 'x' + outputHeight +
+          ' srcB=' + phoneSourceWidth + 'x' + phoneSourceHeight +
+          ' fitA=' + screen.style.objectFit + ' fitB=' + phone.style.objectFit;
+      }
+      // 刻意**不**在这里上报视口：切换布局若触发虚拟屏重建，高德车机版要重新冷启动
+      // （黑屏 5~8 秒 + 启动 logo），「长按切布局」就完全不像瞬时的了。
+      // 主画面用 object-fit: contain 适配新区域，最多留一点黑边；
+      // 只有窗口尺寸真的变了（resize / 全屏）才重新协商分辨率。
+      // 例外是「全屏手机版」：那一路必须按窗口重排（见 reportViewport）。
+    }
+
+    function setLayoutMode(mode) {
+      if (mode !== 'split' && mode !== 'map' && mode !== 'phone') return;
+      if (layoutMode === mode) {
+        applyLayout();
+        return;
+      }
+      layoutMode = mode;
+      applyLayout();
+      // 进「全屏手机版」要主动协商一次副屏尺寸，否则它会一直停在写死的 608×1312
+      // 竖屏上，窗口再宽也只能看到一条竖条居中。其余布局不需要（上报会引发重建）。
+      if (mode === 'phone') scheduleViewportReport();
+    }
+
+    function fitViewport() {
+      applyLayout();
+      clearTimeout(viewportTimer);
+      viewportTimer = setTimeout(reportViewport, 300);
+    }
+
+    function scheduleViewportReport() {
+      clearTimeout(viewportTimer);
+      viewportTimer = setTimeout(reportViewport, 300);
+    }
+
+    async function requestFullscreen(fromGesture = false) {
+      if (embeddedPreview || fullscreenPending || fullscreenSettled ||
+          document.fullscreenElement || document.webkitFullscreenElement) return;
+      const root = document.documentElement;
+      const request = root.requestFullscreen || root.webkitRequestFullscreen;
+      if (!request || document.fullscreenEnabled === false) return;
+      fullscreenPending = true;
+      try {
+        await request.call(root);
+        fullscreenSettled = true;
+      } catch (error) {
+        // Most browsers require a user gesture; keep the full-viewport map usable.
+        fullscreenSettled = fromGesture;
+        console.info('Fullscreen unavailable:', error.message);
+      } finally {
+        fullscreenPending = false;
+        fitViewport();
+      }
+    }
+
+    /**
+     * P1-7：重建阶段文案（纯函数，便于单测）。
+     * 「屏建好了」不等于「出图了」，把三阶段和已耗时直接写出来，用户就不会以为卡死；
+     * 超时单独给一句可重试的提示。
+     */
+    function resizeStatusText(phase, elapsedMs, timedOut) {
+      if (timedOut) return '适配超时 · 高德未出图，点下方按钮重试';
+      const seconds = Math.max(0, Math.round((elapsedMs || 0) / 1000));
+      const suffix = seconds > 0 ? '（已 ' + seconds + ' 秒）' : '';
+      switch (phase) {
+        case 'creating': return '正在创建虚拟屏…' + suffix;
+        case 'launching': return '正在虚拟屏中启动高德…' + suffix;
+        case 'waiting': return '等待高德首帧…' + suffix;
+        default: return '正在适配分辨率，高德车机版重启中…' + suffix;
+      }
+    }
+
+    function syncRetryButton() {
+      if (!retryBtn) return;
+      retryBtn.style.display = resizeTimedOut ? 'block' : 'none';
+    }
+
+    function showStatus(reason) {
+      status.textContent = reason;
+      status.style.display = 'block';
+      syncRetryButton();
+    }
+
+    function hideStatus() {
+      if (embeddedPreview && !hasVideoFrame) return;
+      status.style.display = 'none';
+      syncRetryButton();
+    }
+
+    if (retryBtn) retryBtn.addEventListener('click', () => location.reload());
+
+    screen.addEventListener('load', () => {
+      const ready = screen.naturalWidth > 0 && screen.naturalHeight > 0;
+      if (ready) hasVideoFrame = true;
+      if (ready && control && control.readyState === WebSocket.OPEN) {
+        reconnecting = false;
+        hideStatus();
+      }
+    });
+
+    screen.addEventListener('error', () => {
+      if (embeddedPreview) hasVideoFrame = false;
+      scheduleRetry('视频流连接异常', true);
+    });
+
+    // ── 车机浏览器不支持 MJPEG 时的逐帧 JPEG 拉取（?embedded=1） ──
+    function scheduleEmbeddedFrame(delay = frameIntervalMs) {
+      if (frameTimer !== null || frameLoading || frameStopped || document.hidden || retryTimer) return;
+      frameTimer = setTimeout(() => {
+        frameTimer = null;
+        loadEmbeddedFrame();
+      }, delay);
+    }
+
+    async function loadEmbeddedFrame() {
+      if (frameLoading || frameStopped || document.hidden) return;
+      frameLoading = true;
+      const startedAt = performance.now();
+      const request = { controller: new AbortController(), cancelled: false, reader: null };
+      frameRequest = request;
+      const timeout = setTimeout(() => {
+        request.controller.abort();
+        if (request.reader && request.reader.readyState === FileReader.LOADING) request.reader.abort();
+      }, 3000);
+      try {
+        const response = await fetch('/frame?t=' + Date.now(), {
+          cache: 'no-store', signal: request.controller.signal
+        });
+        if (response.status === 204) {
+          hasVideoFrame = false;
+          showStatus(
+            (resizing || resizeTimedOut)
+              ? resizeStatusText(resizePhase, resizeElapsedMs, resizeTimedOut)
+              : '等待投屏画面...'
+          );
+          return;
+        }
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        const blob = await response.blob();
+        const sequence = response.headers.get('X-Frame-Sequence');
+        if (request.cancelled || (sequence !== null && sequence === frameSequence)) return;
+        const imageUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          request.reader = reader;
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = () => reject(reader.error || new Error('JPEG读取失败'));
+          reader.onabort = () => reject(new Error('JPEG读取已取消'));
+          reader.readAsDataURL(blob);
+        });
+        request.reader = null;
+        if (request.cancelled || frameStopped) return;
+        const image = new Image();
+        await new Promise((resolve, reject) => {
+          const decodeTimeout = setTimeout(() => reject(new Error('JPEG解码超时')), 3000);
+          image.onload = () => { clearTimeout(decodeTimeout); resolve(); };
+          image.onerror = () => { clearTimeout(decodeTimeout); reject(new Error('JPEG解码失败')); };
+          image.src = imageUrl;
+        });
+        if (request.cancelled || frameStopped) return;
+        frameSequence = sequence;
+        screen.src = imageUrl;
+      } catch (error) {
+        if (!request.cancelled && !frameStopped) {
+          hasVideoFrame = false;
+          const reason = error.name === 'AbortError' || request.controller.signal.aborted
+            ? '画面请求超时' : '画面加载失败：' + error.message;
+          scheduleRetry(reason, true);
+        }
+      } finally {
+        clearTimeout(timeout);
+        frameRequest = null;
+        frameLoading = false;
+        scheduleEmbeddedFrame(Math.max(0, frameIntervalMs - (performance.now() - startedAt)));
+      }
+    }
+
+    function pauseEmbeddedFrames() {
+      clearTimeout(frameTimer);
+      frameTimer = null;
+      if (frameRequest) {
+        frameRequest.cancelled = true;
+        frameRequest.controller.abort();
+        if (frameRequest.reader && frameRequest.reader.readyState === FileReader.LOADING) {
+          frameRequest.reader.abort();
+        }
+      }
+    }
+
+    // ── 内嵌卡片里「手机版」那一路的逐帧拉取（9.9.2） ──
+    //
+    // 之前内嵌预览只画车机版，理由写的是「卡片太小、分一半看不清」。但用户要的是
+    // 「app 里也应该看到两块」，所以现在也画。两个必须解决的点：
+    // 1. **不能直接用 /stream?slot=b**：Android WebView 的 Chromium 不支持
+    //    multipart/x-mixed-replace，<img> 永远不解码 → 黑块。必须和主画面一样走 /frame；
+    // 2. **帧率必须压住**：卡片里这块只有百来像素宽，4fps 已经够，再快只是白烧 CPU/内存。
+    const PHONE_FRAME_INTERVAL_MS = 250;
+    let phoneFrameTimer = null;
+    let phoneFrameLoading = false;
+    let phoneFrameSeq = null;
+
+    /** 卡片里手机版当前是否真的该出图：副屏在跑 + 布局不是「只看车机版」。 */
+    function phonePreviewVisible() {
+      return phoneFrame.dataset.active === '1' && effectiveLayout() !== 'map';
+    }
+
+    function schedulePhoneFrame(delay = PHONE_FRAME_INTERVAL_MS) {
+      if (!jpegFrames || phoneFrameTimer !== null || phoneFrameLoading ||
+          document.hidden || retryTimer || !phonePreviewVisible()) return;
+      phoneFrameTimer = setTimeout(() => {
+        phoneFrameTimer = null;
+        loadPhoneFrame();
+      }, delay);
+    }
+
+    async function loadPhoneFrame() {
+      if (phoneFrameLoading || document.hidden) return;
+      phoneFrameLoading = true;
+      const startedAt = performance.now();
+      try {
+        const response = await fetch('/frame?slot=b&t=' + Date.now(), { cache: 'no-store' });
+        if (response.status === 204) return;   // 副屏正在重建，等下一轮
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        const blob = await response.blob();
+        const sequence = response.headers.get('X-Frame-Sequence');
+        if (sequence !== null && sequence === phoneFrameSeq) return;
+        const imageUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = () => reject(reader.error || new Error('JPEG读取失败'));
+          reader.readAsDataURL(blob);
+        });
+        phoneFrameSeq = sequence;
+        phone.src = imageUrl;
+      } catch (_) {
+        // 副屏挂了由 /health 的 secondary.running 收口，这里静默等下一轮，不惊动整页重连
+      } finally {
+        phoneFrameLoading = false;
+        if (phonePreviewVisible()) {
+          schedulePhoneFrame(Math.max(0, PHONE_FRAME_INTERVAL_MS - (performance.now() - startedAt)));
+        }
+      }
+    }
+
+    window.addEventListener('pagehide', () => {
+      if (!jpegFrames) return;
+      frameStopped = true;
+      pauseEmbeddedFrames();
+      clearTimeout(phoneFrameTimer);
+      phoneFrameTimer = null;
+      screen.removeAttribute('src');
+      phone.removeAttribute('src');
+    });
+
+    // ── 触摸反控：把浏览器点击/拖动归一化后回传手机 ──
+    function connectControl() {
+      if (control &&
+          (control.readyState === WebSocket.OPEN ||
+           control.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
+      const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      control = new WebSocket(scheme + '//' + location.host + '/control' +
+        (embeddedPreview ? '?embedded=1' : ''));
+      control.addEventListener('open', () => {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = setInterval(() => {
+          if (control && control.readyState === WebSocket.OPEN) {
+            control.send(JSON.stringify({ type: 'ping' }));
+          }
+        }, 2000);
+        reconnecting = false;
+        hideStatus();
+        // 先拿一次 /health：副屏是否可用决定了分屏宽度，只有拿到它才能算出车机版
+        // 真正的显示区。否则第一次上报按全宽、1 秒后心跳再报分屏宽度 ——
+        // 同一块虚拟屏被重建两次，高德就要冷启动两轮。
+        refreshHealth().finally(fitViewport);
+      });
+      control.addEventListener('message', event => {
+        // 布局切换由 app 端发起，服务端推给我们，这里只负责应用。
+        try {
+          const data = JSON.parse(event.data);
+          if (data && data.type === 'layout') setLayoutMode(data.value);
+        } catch (_) {
+          // 非 JSON 或异常帧直接忽略，不影响控制通道
+        }
+      });
+      control.addEventListener('close', () => {
+        clearInterval(heartbeatTimer);
+        touchChannels.forEach(channel => channel.reset());
+        scheduleRetry('控制连接已断开', false);
+      });
+      control.addEventListener('error', () => {
+        scheduleRetry('控制连接异常', false);
+      });
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (jpegFrames) {
+        if (document.hidden) pauseEmbeddedFrames();
+        else scheduleEmbeddedFrame(0);
+      }
+      if (!document.hidden && !retryTimer &&
+          (!control || control.readyState === WebSocket.CLOSED)) {
+        connectControl();
+      }
+    });
+
+    function reportViewport() {
+      // 9.9：**内嵌预览不再上报视口**，它是纯观看端。
+      //
+      // 9.0~9.8 里内嵌也会申请分辨率，于是同一块自适应虚拟屏被两个页面轮流改尺寸。
+      // 每次改尺寸都要 release + create + 重新拉起高德（冷启动 5~10 秒），
+      // 实测内嵌建 1360x1024 后车机浏览器一接入就连续重建两次，内嵌黑屏十几秒。
+      // 内嵌按虚拟屏真实宽高比 contain 显示，本来就不需要协商尺寸。
+      if (embeddedPreview) return;
+      if (!control || control.readyState !== WebSocket.OPEN) return;
+      // 还没拿到第一次 /health 时不知道副屏在不在跑：这时候上报会按整窗建屏，
+      // 等手机版出来又得重建一次（多一次高德冷启动）。等 healthSeen 再报。
+      if (!healthSeen) return;
+      // 副屏正在重启（几秒）：别急着把主屏拉到整窗尺寸，等它回来。
+      if (phoneBrieflyGone()) return;
+
+      const mode = effectiveLayout();
+      // 9.9.5：全屏手机版时，要协商的是**副屏**的尺寸。
+      // 以前这里直接 return（副屏尺寸写死 608×1312 竖屏），于是窗口明明是横的，
+      // 手机画面也只能是一条竖条居中 —— 这就是「不能自适应最大化」的原因。
+      // 现在把窗口尺寸发给副屏，服务端按同一套规则重建那块虚拟屏，手机版就铺满了。
+      if (mode === 'phone') {
+        const phoneRect = phoneFrame.getBoundingClientRect();
+        sendViewport('b', phoneRect);
+        return;
+      }
+
+      // 车机/桌面浏览器上报的是**车机版那块画面的实际显示区**（分屏时不是整个视口），
+      // 否则按整窗建屏会让车机版被压扁或留大黑边；dpr 决定物理像素密度，
+      // 逻辑视口宽度由服务端统一的换算规则保证，两端排版才一致。
+      sendViewport('a', screen.getBoundingClientRect());
+    }
+
+    window.addEventListener('resize', fitViewport);
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', fitViewport);
+      window.visualViewport.addEventListener('scroll', fitViewport);
+    }
+    document.addEventListener('fullscreenchange', fitViewport);
+    document.addEventListener('webkitfullscreenchange', fitViewport);
+
+    function scheduleRetry(reason, reloadStream) {
+      retryReason = reason;
+      retryReloadStream = retryReloadStream || reloadStream;
+      if (retryTimer) {
+        renderRetry();
+        return;
+      }
+      retryRemaining = 5;
+      renderRetry();
+      retryTimer = setInterval(() => {
+        retryRemaining -= 1;
+        if (retryRemaining > 0) {
+          renderRetry();
+          return;
+        }
+        clearInterval(retryTimer);
+        retryTimer = null;
+        reconnecting = true;
+        showStatus('正在重新连接手机投屏服务...');
+        if (retryReloadStream) {
+          if (jpegFrames) {
+            frameSequence = null;
+            scheduleEmbeddedFrame(0);
+          } else screen.src = '/stream?t=' + Date.now();
+        }
+        retryReloadStream = false;
+        connectControl();
+        setTimeout(refreshHealth, 500);
+      }, 1000);
+    }
+
+    function renderRetry() {
+      showStatus(retryReason + '，' + retryRemaining + ' 秒后自动重试');
+    }
+
+    // ── 触摸通道：两块画面各一套，pointerId 互不干扰 ──
+    function allocatePointerId(pointerIds, browserId) {
+      if (pointerIds.has(browserId)) return pointerIds.get(browserId);
+      const used = new Set(pointerIds.values());
+      const id = used.has(0) ? (used.has(1) ? null : 1) : 0;
+      if (id !== null) pointerIds.set(browserId, id);
+      return id;
+    }
+
+    /** 按元素自身的 rect + 图片实际渲染区（contain 后的内容框）归一化。 */
+    /**
+     * 按元素自身的 rect + 图片实际渲染区归一化：**必须跟 object-fit 保持一致**。
+     * 9.9.8 起小比例偏差用 cover（画面溢出盒子、两侧被裁），这时按 contain 算会把
+     * 触摸坐标整体算偏，所以这里跟着屏幕上的真实缩放走（cover = max，contain = min）。
+     * cover 时内容框会超出盒子，左右可能为负；末尾的 0..1 夹取同时兜住了这点。
+     */
+    function normalizedPoint(element, event, sourceWidth, sourceHeight) {
+      const rect = element.getBoundingClientRect();
+      // 面板被收起（display:none / 宽度 0）时不要算坐标：cover 只用高度也能算出
+      // 一个"合法"比例，会把点击错误地送给另一块屏。
+      if (!(rect.width > 0 && rect.height > 0)) return null;
+      const natural = element.naturalWidth > 0 ? element.naturalWidth : sourceWidth;
+      const naturalHeight = element.naturalHeight > 0 ? element.naturalHeight : sourceHeight;
+      if (!(natural > 0 && naturalHeight > 0)) return null;
+      const fitScale = element.style.objectFit === 'cover' ? Math.max : Math.min;
+      const scale = fitScale(rect.width / natural, rect.height / naturalHeight);
+      const width = natural * scale;
+      const height = naturalHeight * scale;
+      if (!(width > 0 && height > 0)) return null;
+      const left = rect.left + (rect.width - width) / 2;
+      const top = rect.top + (rect.height - height) / 2;
+      return {
+        x: Math.max(0, Math.min(1, (event.clientX - left) / width)),
+        y: Math.max(0, Math.min(1, (event.clientY - top) / height))
+      };
+    }
+
+    function createTouchChannel(element, slot, options) {
+      const pointerIds = new Map();
+      const lastMoveAt = new Map();
+      const sourceWidth = (options && options.sourceWidth) || (() => outputWidth);
+      const sourceHeight = (options && options.sourceHeight) || (() => outputHeight);
+
+      function send(event, action) {
+        if (!control || control.readyState !== WebSocket.OPEN) return;
+        const point = normalizedPoint(element, event, sourceWidth(), sourceHeight());
+        if (!point) return;
+        const pointerId = action === 0
+          ? allocatePointerId(pointerIds, event.pointerId)
+          : pointerIds.get(event.pointerId);
+        if (pointerId === undefined || pointerId === null) return;
+        control.send(JSON.stringify({
+          type: 'pointer', slot, action, pointerId, x: point.x, y: point.y
+        }));
+        if (action === 1 || action === 3) {
+          pointerIds.delete(event.pointerId);
+          lastMoveAt.delete(event.pointerId);
+        }
+      }
+
+      element.addEventListener('pointerdown', event => {
+        event.preventDefault();
+        if (options && options.fullscreen) requestFullscreen(true);
+        element.setPointerCapture(event.pointerId);
+        send(event, 0);
+      });
+      element.addEventListener('pointermove', event => {
+        if (!pointerIds.has(event.pointerId)) return;
+        event.preventDefault();
+        const now = performance.now();
+        if (now - (lastMoveAt.get(event.pointerId) || 0) < 16) return;
+        lastMoveAt.set(event.pointerId, now);
+        send(event, 2);
+      });
+      element.addEventListener('pointerup', event => {
+        event.preventDefault();
+        send(event, 1);
+      });
+      element.addEventListener('pointercancel', event => send(event, 3));
+
+      const channel = {
+        reset() {
+          pointerIds.clear();
+          lastMoveAt.clear();
+        }
+      };
+      touchChannels.push(channel);
+      return channel;
+    }
+
+    createTouchChannel(screen, 'a', { fullscreen: true });
+    createTouchChannel(phone, 'b', {
+      sourceWidth: () => phoneSourceWidth,
+      sourceHeight: () => phoneSourceHeight
+    });
+
+    /**
+     * 副屏流的开关由 /health 的 secondary.running 驱动：
+     * 副屏没开（或正在重建）时服务端回 204，这里就清掉 src，避免 img 反复报错重连。
+     */
+    function syncPhoneStream(health) {
+      const secondary = health && health.secondary;
+      const running = !!(secondary && secondary.running);
+      if (running) {
+        phoneEverRunning = true;
+        phoneLastRunningAt = Date.now();
+      }
+      // 副屏重建只要几秒，但一次「不 running」就足以让整页塌成「全屏车机版」→ 主屏按
+      // 整窗重建 → 高德冷启动 → 副屏回来再缩回去，来回两次启动。所以留 6 秒宽限：
+      // 短暂掉线时面板保持原样（最后一帧冻结），真关了才收起。
+      const visible = running ||
+        (phoneEverRunning && Date.now() - phoneLastRunningAt < PHONE_GRACE_MS);
+      // 9.9.2：内嵌卡片也画手机版了（之前刻意只画车机版）。
+      // 传输方式按环境分：内嵌 WebView 不支持 MJPEG，只能走 /frame 逐帧；
+      // 桌面/车机浏览器继续用 /stream，省掉每帧一次 HTTP。
+      phoneFrame.dataset.active = visible ? '1' : '0';
+      // display 交给 applyLayout 统一决定（这里只标 active）：
+      // 两处都写 display 会打架 —— 之前就是 syncPhoneStream 把它设成 block 之后，
+      // 切「全屏车机版」没有对应的 none，手机版就残留在左上角当悬浮窗。
+      if (!visible) {
+        phoneStreaming = false;
+        phoneFrameSeq = null;
+        phone.removeAttribute('src');
+        clearTimeout(phoneFrameTimer);
+        phoneFrameTimer = null;
+        applyLayout();
+        return;
+      }
+      if (secondary.width > 0 && secondary.height > 0) {
+        phoneSourceWidth = secondary.width;
+        phoneSourceHeight = secondary.height;
+      }
+      if (!phoneStreaming) {
+        phoneStreaming = true;
+        if (jpegFrames) {
+          phoneFrameSeq = null;
+          schedulePhoneFrame(0);
+        } else {
+          phone.src = '/stream?slot=b&t=' + Date.now();
+        }
+      }
+      applyLayout();
+      // 布局从 map 切回 split/phone 时要重新点燃副屏轮询（map 模式下它是停的）。
+      if (jpegFrames && phonePreviewVisible()) schedulePhoneFrame();
+    }
+
+    phone.addEventListener('error', () => {
+      // 只影响副画面自己：不触发整页重试，等下一次 /health 轮询（1s）自动重连。
+      phoneStreaming = false;
+    });
+
+    // ── 只做健康检查：服务是否在跑、画面分辨率、断线重连。不显示任何统计 UI ──
+    async function refreshHealth() {
+      try {
+        const response = await fetch('/health?t=' + Date.now(), { cache: 'no-store' });
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        const health = await response.json();
+        const targetFps = Number(health.targetFps);
+        if (Number.isFinite(targetFps) && targetFps > 0) {
+          // 内嵌卡片只有巴掌大，还把两路画面塞在一起：24fps 是白烧 CPU
+          // （每帧一次 HTTP + base64 + Image 解码）。压到 12fps 肉眼看不出差别。
+          const cap = embeddedPreview ? EMBEDDED_MAX_FPS : 30;
+          frameIntervalMs = 1000 / Math.min(cap, targetFps);
+        }
+        if (health.width > 0 && health.height > 0) {
+          outputWidth = health.width;
+          outputHeight = health.height;
+        }
+        // 第一次拿到 /health 才知道副屏在不在跑、窗口该按哪块画面算比例。
+        // 在此之前（页面刚加载）不上报视口，否则会按「还没显示手机版」的整窗尺寸
+        // 建一次屏，等手机版出来又要重建 —— 白白多一次高德冷启动。
+        healthSeen = true;
+        externalClaimed = health.externalViewportClaimed === true;
+        resizing = health.resizing === true;
+        resizePhase = typeof health.resizingPhase === 'string' ? health.resizingPhase : '';
+        resizeElapsedMs = Number(health.resizingElapsedMs) || 0;
+        resizeTimedOut = health.resizeTimedOut === true;
+        // P1-7：分阶段进度 + 已耗时；超时后即使 resizing 已置 false，也保留提示和重试按钮。
+        if (resizing || resizeTimedOut) {
+          showStatus(resizeStatusText(resizePhase, resizeElapsedMs, resizeTimedOut));
+        } else if (hasVideoFrame && !retryTimer) {
+          hideStatus();
+        }
+        syncRetryButton();
+        // 兜底：万一错过了 WebSocket 的布局广播（刚重连、断线期间切换），用轮询结果纠偏。
+        if (typeof health.layout === 'string') setLayoutMode(health.layout);
+        syncPhoneStream(health);
+        if (!health.running) {
+          scheduleRetry('手机投屏异常：' + (health.status || '服务未运行'), true);
+        } else if (!retryTimer && !reconnecting &&
+                   control && control.readyState === WebSocket.OPEN) {
+          hideStatus();
+        }
+      } catch (error) {
+        scheduleRetry('无法连接手机投屏服务', true);
+      }
+    }
+
+    fitViewport();
+    requestFullscreen();
+    connectControl();
+    if (jpegFrames) scheduleEmbeddedFrame(0);
+    else screen.src = '/stream';
+    refreshHealth();
+    setInterval(refreshHealth, 1000);
+    setInterval(reportViewport, 5000);
+  </script>
+</body>
+</html>

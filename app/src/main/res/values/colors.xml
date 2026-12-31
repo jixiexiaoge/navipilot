@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+        2026-11-28（S2-9）：black / white / gray / grey / blue / darkyellow / drive_way_gray_bg
+        七个颜色全仓库零引用（lint UnusedResources 核实），已删除。
+        主题与卡片颜色都在 Compose 侧用 Color(0xFF...) 字面量定义，不走资源表。
+        以后加颜色资源请同时确认有 XML 或代码引用，否则下次 lint 又会报回来。
+    -->
+</resources>

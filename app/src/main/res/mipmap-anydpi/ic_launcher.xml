@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    自适应图标（2026-11-29）：背景矢量渐变 + 前景矢量车道箭头 + Android 13 单色层。
+
+    <monochrome> 只在支持主题图标的启动器上生效（系统会忽略旧版本），
+    所以这里写在同一份 anydpi 里即可，不需要再拆 -v33 目录。
+-->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+    <monochrome android:drawable="@drawable/ic_launcher_monochrome" />
+</adaptive-icon>

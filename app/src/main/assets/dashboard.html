@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>CP搭子 · 高德实时数据</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <style>
+    /*
+     * 独立看板页布局修复（10.5.6）。
+     *
+     * dashboard.css 里所有 `.dashboard XXX` 规则都是给「投屏播放器页」写的：
+     * 那页有 #mapRegion（左地图）+ #dashboardTelemetry（右看板），所以
+     * `.dashboard #dashboardLayout` 被设成两列 grid、flex:1 1 0、min-height:0。
+     *
+     * 本页是**独立看板页**、没有地图元素。dashboard.js 的 mount() 无条件给
+     * <html> 加 dashboard class，于是看板被塞进第一列、高度塌缩成 0 ——
+     * 16 个面板卡片全在 DOM 里，却一个都看不见（整页只剩顶部两条细线）。
+     *
+     * 这里只覆盖布局规则，卡片/仪表/cockpit 的视觉样式仍复用 dashboard.css。
+     * 选择器带 body.probe-standalone 提高优先级，压过 @media 里的同名规则。
+     */
+    html.dashboard body.probe-standalone { display: block; height: 100vh; overflow: auto; }
+    html.dashboard body.probe-standalone #dashboardLayout {
+      display: block; height: auto; min-height: 100%;
+      padding: 12px 16px 28px;
+      grid-template-columns: none; grid-template-rows: none; gap: 0;
+    }
+    /* 独立页没有「纯地图」可切，隐藏切换按钮，避免点一下把看板关掉变空白 */
+    html.dashboard body.probe-standalone #dashboardToggle { display: none !important; }
+    /* 顶部三个关键指标在独立页要显示（播放器页里被 .dashboard 规则隐藏了） */
+    html.dashboard body.probe-standalone #dashboardHero {
+      display: flex; justify-content: flex-start; flex: 0 0 auto; padding: 10px 0 4px;
+    }
+    html.dashboard body.probe-standalone #dashboardTelemetry {
+      overflow: visible; min-height: 0; padding: 0;
+    }
+    html.dashboard body.probe-standalone #dashboardHeader { max-height: none; overflow: visible; }
+    @media (max-width: 850px) {
+      html.dashboard body.probe-standalone #dashboardLayout { display: block; overflow: visible; }
+      html.dashboard body.probe-standalone #dashboardHeader { max-height: none; overflow: visible; }
+    }
+  </style>
+</head>
+<body class="probe-standalone">
+  <div id="dashboardLayout">
+    <button id="dashboardToggle" type="button" hidden>看板</button>
+    <header id="dashboardHeader">
+      <div class="dashboard-eyebrow">CP搭子 · 高德实时数据</div>
+      <h1>高德探针</h1>
+      <div class="dashboard-notes">只读看板 · 数值按各自过期时间自动撤下 · 每 2 秒刷新</div>
+    </header>
+    <div id="dashboardTelemetry">
+      <div id="dashboardConnection">正在连接本地探针服务…</div>
+      <div id="dashboardHero"></div>
+      <details id="dashboardPanels" open></details>
+    </div>
+  </div>
+  <script src="/dashboard.js"></script>
+</body>
+</html>
