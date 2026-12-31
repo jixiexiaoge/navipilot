@@ -1,12 +1,33 @@
-# Navipilot source snapshot
+# CP 搭子（Navipilot）
 
-This branch contains a partial snapshot of Navipilot's Android source code.
-It is not a complete or buildable release.
+CP 搭子是一个围绕 Android 导航信息展示与车载设备数据交互开展研究的项目。项目尝试将导航应用提供的路线、道路和车道等信息整理成统一的数据模型，并与 Carrot 兼容系统及相关仪表界面进行衔接。
 
-The snapshot excludes components and resources awaiting redistribution
-review, including Tencent integration, vehicle SDK code, media assets,
-test fixtures, and bundled binary dependencies. It also excludes local
-configuration, signing material, databases, archives, and server code.
+## 项目背景
 
-The included project-authored code is provided under the MIT license.
-Third-party applications, trademarks, and dependencies have their own terms.
+据作者介绍，项目约于三年前开始围绕高德地图与 Carrot 系统开展研究，并在后续迭代中逐步扩展导航信息映射、车道信息展示和设备投屏等能力。当前公开的是部分项目源代码，并非完整发行版。
+
+## 设计概览
+
+整体流程可概括为：
+
+1. 从设备和导航应用提供的、已获授权的数据接口接收导航信息。
+2. 将不同来源的信息整理为项目内部的数据模型。
+3. 按目标系统支持的格式转换并传递，用于导航状态展示和相关交互。
+
+不同应用、设备和接口能够提供的数据并不相同，因此本项目不承诺固定的数据覆盖率或所有功能均可用。请以实际设备、授权范围和当前公开代码为准。
+
+## 当前源码范围
+
+本仓库是 Navipilot Android 项目的部分源码快照，不是完整或可直接构建的发行版本。由于分发与授权审查，快照未包含部分组件和资源，包括腾讯集成、车辆 SDK 代码、媒体资源、测试数据及打包的二进制依赖；本地配置、签名材料、数据库、归档文件和服务器端代码也不在其中。
+
+## 安全与合规
+
+本项目属于研究性质的软件，不是经过安全认证的驾驶辅助或自动驾驶系统。它不能替代驾驶员判断，也不应作为转向、加速、减速或变道的唯一依据。请勿在公共道路上依赖未经验证的自动化功能；测试时应遵守当地法律、交通规则、设备要求及相关软件的服务条款。
+
+仅使用你有权访问的数据和接口。本文档不提供绕过应用保护、破解软件或未经授权提取数据的说明。
+
+## 致谢与许可
+
+如果你基于本项目开展研究或二次开发，欢迎在你的项目说明中注明 **CP 搭子（Navipilot）** 并链接到本仓库。
+
+本仓库中项目作者编写并纳入许可范围的代码采用 MIT License。第三方应用、商标、SDK 和依赖仍受各自许可与服务条款约束。
